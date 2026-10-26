@@ -88,6 +88,9 @@ let originalListOnce = false;
 let nativePrepared = [];
 let nativeChangeOwner = null;
 let extensionEnabled = true;
+let runtimeReady = false;
+let runtimeActivation = null;
+let lifecycleEpoch = 0;
 let uiSurface = null;
 let uiActivation = null;
 let menuObserver = null;
@@ -1506,7 +1509,7 @@ function updatePinchGesture(canvas) {
 function requestStoryMode(action) {
   const ctx = context();
   if (storyMode(ctx)) return false;
-  pendingModeAction = { chat: ctx.chat, chatId: ctx.chatId, characterId: ctx.characterId, action };
+  pendingModeAction = { ...chatOwner(ctx), action };
   openTree();
   return true;
 }
@@ -1517,7 +1520,7 @@ async function chooseStoryMode(mode) {
   const owner = { chat: ctx.chat, chatId: ctx.chatId, characterId: ctx.characterId };
   const request = pendingModeAction;
   if (state.busy || isGenerating()) throw Error("请等待当前操作结束。");
-  if (request && (ctx.chat !== request.chat || ctx.chatId !== request.chatId || ctx.characterId !== request.characterId)) throw Error("聊天已改变，请重新选择故事模式。");
+  if (request && !ownsChat(request, ctx)) throw Error("聊天已改变，请重新选择故事模式。");
   if (storyMode(ctx)) throw Error("当前故事的模式已经固定。");
   if (mode === "native") await runNative(() => nativeStorage.initialize());
   else {
@@ -1534,6 +1537,7 @@ async function chooseStoryMode(mode) {
 }
 
 async function openStoryLibrary(rebuild = false) {
+  if ((!uiSurface || uiActivation) && runtimeReady) return useUi(() => openStoryLibrary(rebuild));
   if (state.busy || isGenerating()) throw Error("请等待当前操作结束。");
   const ctx = context();
   if (!isSoloChat(ctx)) throw Error("请先打开单人角色聊天。");
@@ -1636,6 +1640,13 @@ function showNativeReply(index, swipeId) {
   const ctx = context();
   const message = ctx.chat[index];
   if (!canForkCurrentSwipe(message) || typeof message.swipes[swipeId] !== "string") throw Error("重说回复不存在。");
+  if ((!uiSurface || uiActivation) && runtimeReady) {
+    requestUi(() => {
+      if (context().chat[index] !== message) throw Error("重说消息已改变，请重新选择回复。");
+      showNativeReply(index, swipeId);
+    });
+    return;
+  }
   nativePreview = { chat: ctx.chat, chatId: ctx.chatId, message, index, swipeId,
     variantId: replyVersionId(message, swipeId), text: swipeId === (message.swipe_id ?? 0) ? message.mes : message.swipes[swipeId] };
   const detail = uiDocument().querySelector('#story-branch-tree [data-role="floor-detail"]');
@@ -1679,7 +1690,10 @@ function openFloorDetail(detail) {
 
 function openTree() {
   const panel = uiDocument().getElementById("story-branch-tree");
-  if (!panel) return;
+  if (!panel) {
+    if (runtimeReady) requestUi(openTree);
+    return;
+  }
   panel.classList.remove("is-library");
   const toggle = panel.querySelector('[data-action="toggle-view"]');
   const opening = panel.hidden;
@@ -1741,6 +1755,10 @@ function closeConfirmation() {
 
 function openConfirmation(request, title, message, acceptLabel) {
   const dialog = uiDocument().getElementById("story-branch-tree-confirm");
+  if (!dialog && runtimeReady) {
+    requestUi(() => openConfirmation(request, title, message, acceptLabel));
+    return;
+  }
   if (!dialog) throw new Error("确认弹窗未加载。");
   const ctx = context();
   if (dialog.hidden) confirmationReturnFocus = uiDocument().activeElement;
@@ -1998,7 +2016,7 @@ function renderForkButtons() {
   const ctx = context();
   const chat = document.getElementById("chat");
   if (!chat) return;
-  const enabled = extensionEnabled && Boolean(uiSurface) && typeof chatClickHandler === "function" && isSoloChat(ctx);
+  const enabled = extensionEnabled && runtimeReady && typeof chatClickHandler === "function" && isSoloChat(ctx);
   const tree = enabled && !currentChatIssue(ctx) ? graphFrom(ctx) : null;
   const replyAliases = new Map();
   if (tree && tree.storageMode !== "native") {
@@ -2787,24 +2805,44 @@ function installEvents(ctx) {
   bindEvent(eventSource, types.GENERATION_STOPPED, handleMessageChanged);
 }
 
-function installUi(menu, markup) {
+function installLauncher(menu) {
+  if (document.getElementById("story-branch-tree-wand-container")) return;
+  const container = document.createElement("div");
+  container.id = "story-branch-tree-wand-container";
+  container.className = "extension_container";
+  const launcher = document.createElement("div");
+  launcher.id = "story-branch-tree-launcher";
+  launcher.className = "list-group-item flex-container flexGap5 interactable";
+  launcher.setAttribute("role", "button");
+  launcher.tabIndex = 0;
+  launcher.title = "打开剧情分支树";
+  const icon = document.createElement("div");
+  icon.className = "fa-fw fa-solid fa-code-branch extensionsMenuExtensionButton";
+  const label = document.createElement("span");
+  label.textContent = "剧情分支树";
+  launcher.append(icon, label);
+  container.append(launcher);
+  launcher.addEventListener("click", openTree);
+  launcher.addEventListener("keydown", event => {
+    if (event.key === "Enter" || event.key === " ") { event.preventDefault(); openTree(); }
+  });
+  menu.append(container);
+}
+
+function installUi(markup) {
   if (typeof markup !== "string" || !markup.trim()) throw Error("剧情分支树界面模板加载失败，请检查扩展文件并重新加载页面。");
   const template = document.createElement("div");
   template.innerHTML = markup;
-  const launcherContainer = template.querySelector("#story-branch-tree-wand-container");
-  const launcher = template.querySelector("#story-branch-tree-launcher");
   const treePanel = template.querySelector("#story-branch-tree");
   const confirmDialog = template.querySelector("#story-branch-tree-confirm");
   const panelRoles = ["canvas", "world", "status", "empty", "mode-picker", "story-library", "note-editor", "floor-detail"];
   const confirmSelectors = ['[data-role="confirm-title"]', '[data-role="confirm-message"]', '[data-action="confirm-accept"]', '[data-action="confirm-cancel"]'];
-  if (!launcherContainer || !launcher || !treePanel || !confirmDialog
-    || !launcherContainer.contains(launcher)
+  if (!treePanel || !confirmDialog
     || panelRoles.some(role => !treePanel.querySelector(`[data-role="${role}"]`))
     || confirmSelectors.some(selector => !confirmDialog.querySelector(selector))) {
     throw Error("剧情分支树界面模板不完整，请更新扩展并重新加载页面。");
   }
   uiSurface.root.append(treePanel, confirmDialog);
-  menu.append(launcherContainer);
   updateAppearance();
   panelClickHandler = async (event) => {
     const button = event.target.closest("[data-action]");
@@ -2956,10 +2994,6 @@ function installUi(menu, markup) {
       event.preventDefault();
       event.target.click();
     }
-  });
-  launcher.addEventListener("click", openTree);
-  launcher.addEventListener("keydown", (event) => {
-    if (event.key === "Enter" || event.key === " ") { event.preventDefault(); openTree(); }
   });
   const canvas = treePanel.querySelector('[data-role="canvas"]');
   canvasPointerHandler = (event) => {
@@ -3359,6 +3393,9 @@ function installUi(menu, markup) {
     else closeTree();
   };
   uiSurface.root.addEventListener("keydown", canvasKeyHandler);
+}
+
+function installChatActions() {
   chatClickHandler = (event) => {
     if (currentChatIssue() && event.target.closest('.story-branch-tree__fork-button, .mes_create_branch, .story-branch-tree__history-swipes .swipe_left, .story-branch-tree__history-swipes .swipe_right')) {
       event.preventDefault();
@@ -3478,7 +3515,6 @@ export async function activate() {
   const ctx = context();
   if (!ctx) return;
   const menu = document.getElementById("extensionsMenu");
-  if (uiSurface || uiActivation) return;
   if (!menu) {
     // The host appends its wand menu to body. Watch only those direct additions
     // while waiting, then release the observer on discovery or disable.
@@ -3495,51 +3531,85 @@ export async function activate() {
   }
   menuObserver?.disconnect();
   menuObserver = null;
-  const attempt = uiActivation = {};
-  let surface = null;
-  try {
-    const markup = await ctx.renderExtensionTemplateAsync(extensionFolderFromUrl(), "settings", {});
-    if (uiActivation !== attempt || !extensionEnabled) return;
-    surface = createUiSurface(new URL("./style.css?v=0.1.86", import.meta.url).href);
-    uiSurface = surface;
-    await surface.ready;
-    if (uiActivation !== attempt || !extensionEnabled) return;
-    installUi(menu, markup);
-    installEvents(ctx);
-    installPublicApi();
-    disposeRecentStories?.();
-    disposeRecentStories = installRecentStories({ getContext: context });
-    await handleChatLoaded();
-    if (uiActivation === attempt && uiSurface === surface && extensionEnabled) console.info("[StoryBranchTree] Ready");
-  } catch (error) {
-    if (uiActivation === attempt) {
+  installLauncher(menu);
+  if (runtimeActivation) return runtimeActivation.promise;
+  if (runtimeReady) return;
+  const attempt = runtimeActivation = {};
+  attempt.promise = Promise.resolve().then(async () => {
+    if (runtimeActivation !== attempt || !extensionEnabled) return;
+    try {
+      installChatActions();
+      installEvents(ctx);
+      installPublicApi();
+      disposeRecentStories = installRecentStories({ getContext: context });
+      runtimeReady = true;
+      await handleChatLoaded();
+      if (runtimeActivation === attempt && extensionEnabled) console.info("[StoryBranchTree] Ready");
+    } catch (error) {
+      if (runtimeActivation !== attempt) return;
       disable();
-      console.error("[StoryBranchTree] Could not load settings panel", error);
+      console.error("[StoryBranchTree] Runtime activation failed", error);
       toast("error", `剧情分支树启动失败：${error.message}`);
-    } else surface?.dispose();
-    return;
-  } finally {
-    if (uiActivation === attempt) uiActivation = null;
-  }
+    } finally {
+      if (runtimeActivation === attempt) runtimeActivation = null;
+    }
+  });
+  return attempt.promise;
 }
 
-export function disable() {
-  extensionEnabled = false;
-  chatLoadEpoch++;
-  chatLoadIssue = null;
-  uiActivation = null;
-  menuObserver?.disconnect();
-  menuObserver = null;
+async function ensureUi() {
+  if (!extensionEnabled || !runtimeReady) throw Error("剧情分支树尚未启用，请在扩展管理中启用并刷新页面。");
+  if (uiActivation) return uiActivation.promise;
+  if (uiSurface) return true;
+  const attempt = uiActivation = {};
+  const launcher = document.getElementById("story-branch-tree-launcher");
+  launcher?.setAttribute("aria-busy", "true");
+  if (launcher) launcher.title = "正在加载分支树窗口";
+  attempt.promise = Promise.resolve().then(async () => {
+    try {
+      if (uiActivation !== attempt || !extensionEnabled) return false;
+      const markup = await context().renderExtensionTemplateAsync(extensionFolderFromUrl(), "settings", {});
+      if (uiActivation !== attempt || !extensionEnabled) return false;
+      uiSurface = createUiSurface(new URL("./style.css?v=0.1.87", import.meta.url).href);
+      await uiSurface.ready;
+      if (uiActivation !== attempt || !extensionEnabled) return false;
+      installUi(markup);
+      return true;
+    } catch (error) {
+      if (uiActivation !== attempt) return false;
+      disposeUi();
+      throw Error(`分支树窗口加载失败：${error.message} 菜单入口已保留，处理原因后可再次点击打开。`, { cause: error });
+    } finally {
+      launcher?.removeAttribute("aria-busy");
+      if (launcher) launcher.title = "打开剧情分支树";
+      if (uiActivation === attempt) uiActivation = null;
+    }
+  });
+  return attempt.promise;
+}
+
+async function useUi(action) {
+  const owner = chatOwner(), epoch = lifecycleEpoch;
+  if (!await ensureUi() || !extensionEnabled || epoch !== lifecycleEpoch) return;
+  if (!ownsChat(owner)) {
+    if (pendingModeAction && !ownsChat(pendingModeAction)) pendingModeAction = null;
+    throw Error("聊天已改变，请重新打开分支树或选择操作。");
+  }
+  return action();
+}
+
+function requestUi(action) {
+  void useUi(action).catch(error => {
+    console.error("[StoryBranchTree] Could not open window", error);
+    toast("error", error.message);
+  });
+}
+
+function disposeUi() {
   canvasResizeObserver?.disconnect();
   canvasResizeObserver = null;
   if (canvasResizeFrame !== null) cancelAnimationFrame(canvasResizeFrame);
   canvasResizeFrame = null;
-  disposeRecentStories?.();
-  disposeRecentStories = null;
-  nativeStorage.epoch++;
-  for (const [source, eventName, handler] of eventHandlers.splice(0)) {
-    source.removeListener(eventName, handler);
-  }
   const panel = uiDocument().getElementById("story-branch-tree");
   const confirmDialog = uiDocument().getElementById("story-branch-tree-confirm");
   if (panel && panelClickHandler) panel.removeEventListener("click", panelClickHandler);
@@ -3550,14 +3620,7 @@ export function disable() {
     if (canvas && canvasWheelHandler) canvas.removeEventListener("wheel", canvasWheelHandler);
   }
   if (canvasKeyHandler) uiSurface?.root.removeEventListener("keydown", canvasKeyHandler);
-  if (chatClickHandler) document.removeEventListener("click", chatClickHandler, true);
-  if (pendingSendGuard) {
-    document.removeEventListener("click", pendingSendGuard, true);
-    document.removeEventListener("keydown", pendingSendGuard, true);
-  }
   panelClickHandler = null;
-  chatClickHandler = null;
-  pendingSendGuard = null;
   canvasPointerHandler = null;
   canvasWheelHandler = null;
   canvasKeyHandler = null;
@@ -3567,6 +3630,42 @@ export function disable() {
   pinchGesture = null;
   suppressEndClickBranchId = null;
   renderedLayout = null;
+  pendingNoteEditor?.finish(null);
+  pendingNoteEditor = null;
+  pendingConfirmation = null;
+  confirmationReturnFocus = null;
+  detailReturnFocus = null;
+  uiSurface?.dispose();
+  panel?.remove();
+  confirmDialog?.remove();
+  uiSurface = null;
+  document.body.classList.remove("story-branch-tree-open");
+  document.body.classList.remove("story-branch-tree-confirm-open");
+}
+
+export function disable() {
+  extensionEnabled = false;
+  runtimeReady = false;
+  lifecycleEpoch++;
+  chatLoadEpoch++;
+  chatLoadIssue = null;
+  runtimeActivation = null;
+  uiActivation = null;
+  menuObserver?.disconnect();
+  menuObserver = null;
+  disposeRecentStories?.();
+  disposeRecentStories = null;
+  nativeStorage.epoch++;
+  for (const [source, eventName, handler] of eventHandlers.splice(0)) {
+    source.removeListener(eventName, handler);
+  }
+  if (chatClickHandler) document.removeEventListener("click", chatClickHandler, true);
+  if (pendingSendGuard) {
+    document.removeEventListener("click", pendingSendGuard, true);
+    document.removeEventListener("keydown", pendingSendGuard, true);
+  }
+  chatClickHandler = null;
+  pendingSendGuard = null;
   pendingModeAction = null;
   nativePreview = null;
   libraryEntries = [];
@@ -3578,21 +3677,11 @@ export function disable() {
   nativeChangeOwner = null;
   nativeStorage.cachedView = null;
   removePublicApi();
-  pendingNoteEditor?.finish(null);
-  pendingNoteEditor = null;
-  pendingConfirmation = null;
-  confirmationReturnFocus = null;
-  detailReturnFocus = null;
   state.busy = false;
   state.routeSwitching = false;
   // Restore focus while the focused dialog is still connected to the host.
-  uiSurface?.dispose();
-  panel?.remove();
-  confirmDialog?.remove();
-  uiSurface = null;
+  disposeUi();
   document.getElementById("story-branch-tree-wand-container")?.remove();
-  document.body.classList.remove("story-branch-tree-open");
-  document.body.classList.remove("story-branch-tree-confirm-open");
   document.querySelectorAll(".story-branch-tree__fork-button").forEach((button) => button.remove());
   document.querySelectorAll(".story-branch-tree__managed-fork").forEach(bar => bar.classList.remove("story-branch-tree__managed-fork"));
   document.querySelectorAll(".mes.story-branch-tree__history-swipes").forEach(row => {
@@ -3601,6 +3690,14 @@ export function disable() {
   });
 }
 
-if (host.legacy() && typeof globalThis.jQuery === "function") {
-  globalThis.jQuery(() => activate().catch(error => console.error("[StoryBranchTree] Legacy activation failed", error)));
+async function bootstrap() {
+  // Some derived hosts load modules without manifest hooks. Share the same
+  // initializer, but never revive an extension disabled before DOM readiness.
+  const ctx = context();
+  if (!extensionEnabled || !ctx || ctx.extensionSettings?.disabledExtensions?.includes(extensionFolderFromUrl())) return;
+  return activate();
+}
+
+if (typeof globalThis.jQuery === "function") {
+  globalThis.jQuery(() => bootstrap().catch(error => console.error("[StoryBranchTree] Activation failed", error)));
 }

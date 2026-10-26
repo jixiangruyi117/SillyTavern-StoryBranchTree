@@ -21,9 +21,10 @@ const source = (await readFile(new URL("../index.js", import.meta.url), "utf8"))
   .replace(/"\.\/modules\/StoryTree\.js(?:\?[^\"]*)?"/, JSON.stringify(new URL("../modules/StoryTree.js", import.meta.url).href))
   .replace(/"\.\/modules\/MemoryState\.js(?:\?[^\"]*)?"/, JSON.stringify(new URL("../modules/MemoryState.js", import.meta.url).href))
   .replace('"../../../../script.js"', JSON.stringify(coreStub))
-  .replace('"../../../RossAscends-mods.js"', JSON.stringify(enterStub));
+  .replace('"../../../RossAscends-mods.js"', JSON.stringify(enterStub))
+  .replaceAll('import.meta.url', JSON.stringify('https://example.invalid/scripts/extensions/third-party/Tree/index.js'));
 const extension = await import("data:text/javascript," + encodeURIComponent(source
-  + "\nexport { installPublicApi, removePublicApi, replaceActiveProjection, handlePendingSend, syncLiveChat, handleMessageChanged, openBranchSwitchConfirm, invalidateMemoryTasks, clampViewScale, fitView, zoomAt, view, saveCardPosition, saveForkPosition, saveCompactPosition, saveEndingPosition, historicalReplySource, routeUsesReply, nativeStorage, handleChatLoaded, singleMemoryCompatibility, ensureSingleMemory, updateLayoutBounds, fitCompactText, openLibraryStoryTree, extensionFolderFromUrl, currentChatIssue, runNative, forkFromMessage };\n//# sourceURL=StoryBranchTree-index.test.js"));
+  + "\nexport { installPublicApi, removePublicApi, replaceActiveProjection, handlePendingSend, syncLiveChat, handleMessageChanged, openBranchSwitchConfirm, invalidateMemoryTasks, clampViewScale, fitView, zoomAt, view, saveCardPosition, saveForkPosition, saveCompactPosition, saveEndingPosition, historicalReplySource, routeUsesReply, nativeStorage, handleChatLoaded, singleMemoryCompatibility, ensureSingleMemory, updateLayoutBounds, fitCompactText, openLibraryStoryTree, extensionFolderFromUrl, currentChatIssue, runNative, forkFromMessage, bootstrap, ensureUi, useUi };\n//# sourceURL=StoryBranchTree-index.test.js"));
 
 test("UI templates follow renamed extension folders and TT asset URLs", () => {
   assert.equal(extension.extensionFolderFromUrl("https://example.invalid/prefix/scripts/extensions/third-party/Renamed%20Tree/index.js?v=0.1.84"), "third-party/Renamed Tree");
@@ -1036,4 +1037,157 @@ test("long trees fit both axes below the old zoom minimum and preserve the zoom 
   assert.equal(extension.clampViewScale(NaN), extension.view.scale);
   assert.equal(extension.clampViewScale(0), 0.000001);
   assert.equal(extension.clampViewScale(10000), 64);
+});
+
+let lifecycleSequence = 0;
+async function entryFixture(t) {
+  class Node extends EventTarget {
+    children = [];
+    attributes = new Map();
+    classList = { remove() {} };
+    append(...nodes) { for (const node of nodes) { node.parent = this; this.children.push(node); } }
+    remove() { if (this.parent) this.parent.children = this.parent.children.filter(node => node !== this); }
+    setAttribute(key, value) { this.attributes.set(key, value); }
+    removeAttribute(key) { this.attributes.delete(key); }
+    getAttribute(key) { return this.attributes.get(key); }
+    querySelector() { return null; }
+    querySelectorAll() { return []; }
+  }
+  const doc = new EventTarget();
+  doc.body = new Node();
+  doc.createElement = () => new Node();
+  const find = (node, id) => node.id === id ? node : node.children.map(child => find(child, id)).find(Boolean);
+  doc.getElementById = id => find(doc.body, id) ?? null;
+  doc.querySelectorAll = () => [];
+  const menu = new Node(); menu.id = "extensionsMenu"; doc.body.append(menu);
+  const subscriptions = new Map(), calls = { templates: 0, writes: 0 };
+  let id = 0;
+  const tree = createStoryTree([{ is_user: false, mes: "fixture" }], () => `entry-${++id}`);
+  const ctx = {
+    chatId: "entry-chat", characterId: 0, chat: resolveStoryBranch(tree),
+    chatMetadata: { story_branch_tree: tree }, extensionSettings: {},
+    eventTypes: { CHAT_LOADED: "chat-loaded" },
+    eventSource: {
+      on(name, handler) { if (!subscriptions.has(name)) subscriptions.set(name, new Set()); subscriptions.get(name).add(handler); },
+      removeListener(name, handler) { subscriptions.get(name)?.delete(handler); },
+    },
+    updateChatMetadata(patch) { Object.assign(this.chatMetadata, patch); },
+    saveMetadataDebounced() { calls.writes++; },
+    async renderExtensionTemplateAsync() { calls.templates++; throw Error("template unavailable"); },
+  };
+  const saved = ["document", "SillyTavern", "dispatchEvent", "toastr"].map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)]);
+  Object.assign(globalThis, { document: doc, SillyTavern: { getContext: () => ctx }, dispatchEvent: () => {}, toastr: { warning() {}, error() {} } });
+  t.mock.method(console, "info", () => {});
+  const app = await import("data:text/javascript," + encodeURIComponent(source
+    + `\nexport { bootstrap, ensureUi, useUi };\n// entry-fixture-${++lifecycleSequence}`));
+  t.after(() => {
+    app.disable();
+    for (const [key, descriptor] of saved) {
+      if (descriptor) Object.defineProperty(globalThis, key, descriptor);
+      else delete globalThis[key];
+    }
+  });
+  return { app, ctx, doc, menu, calls, subscriptions };
+}
+
+test("DOM-ready startup without hooks installs one entry and synchronizes once without loading the window", async t => {
+  const { app, doc, menu, calls, subscriptions } = await entryFixture(t);
+  await Promise.all([app.bootstrap(), app.activate(), app.bootstrap()]);
+  assert.ok(doc.getElementById("story-branch-tree-launcher"));
+  assert.equal(menu.children.length, 1);
+  assert.equal(calls.templates, 0);
+  assert.equal(calls.writes, 1);
+  assert.equal(subscriptions.get("chat-loaded").size, 1);
+  assert.ok(globalThis.SillyTavernStoryBranchTree);
+  app.disable();
+  assert.equal(menu.children.length, 0);
+  assert.equal(subscriptions.get("chat-loaded").size, 0);
+  assert.equal(globalThis.SillyTavernStoryBranchTree, undefined);
+});
+
+test("automatic startup respects the installed extension's disabled setting, while explicit activation can enable it", async t => {
+  const { app, ctx, menu, calls } = await entryFixture(t);
+  ctx.extensionSettings.disabledExtensions = ["third-party/Tree"];
+  await app.bootstrap();
+  assert.equal(menu.children.length, 0);
+  assert.equal(calls.writes, 0);
+  await app.activate();
+  assert.equal(menu.children.length, 1);
+  assert.equal(calls.writes, 1);
+});
+
+test("a delayed DOM-ready callback cannot revive an explicitly disabled extension", async t => {
+  const { app, menu } = await entryFixture(t);
+  app.disable();
+  await app.bootstrap();
+  assert.equal(menu.children.length, 0);
+  assert.equal(globalThis.SillyTavernStoryBranchTree, undefined);
+});
+
+test("failed window loading retains its entry, runtime API and protection events for an explicit retry", async t => {
+  const { app, doc, calls, subscriptions } = await entryFixture(t);
+  await app.activate();
+  const api = globalThis.SillyTavernStoryBranchTree;
+  for (let i = 0; i < 2; i++) {
+    await assert.rejects(app.ensureUi(), /template unavailable.*菜单入口已保留/);
+    assert.ok(doc.getElementById("story-branch-tree-launcher"));
+    assert.equal(doc.getElementById("story-branch-tree-launcher").getAttribute("aria-busy"), undefined);
+    assert.equal(globalThis.SillyTavernStoryBranchTree, api);
+    assert.equal(subscriptions.get("chat-loaded").size, 1);
+  }
+  assert.equal(calls.templates, 2);
+  assert.equal(calls.writes, 1);
+});
+
+test("concurrent first opens share one window load and never run their actions on failure", async t => {
+  const { app, ctx, doc } = await entryFixture(t);
+  await app.activate();
+  let rejectLoad, loads = 0, actions = 0;
+  ctx.renderExtensionTemplateAsync = () => { loads++; return new Promise((_, reject) => { rejectLoad = reject; }); };
+  const results = Promise.allSettled([app.useUi(() => actions++), app.useUi(() => actions++)]);
+  await Promise.resolve();
+  assert.equal(loads, 1);
+  assert.equal(doc.getElementById("story-branch-tree-launcher").getAttribute("aria-busy"), "true");
+  rejectLoad(Error("not found"));
+  assert.ok((await results).every(result => result.status === "rejected"));
+  assert.equal(actions, 0);
+});
+
+test("a late failed window load cannot remove a newly enabled runtime or run the old action", async t => {
+  const { app, ctx, doc, subscriptions } = await entryFixture(t);
+  await app.activate();
+  let rejectLoad, actions = 0;
+  ctx.renderExtensionTemplateAsync = () => new Promise((_, reject) => { rejectLoad = reject; });
+  const pending = app.useUi(() => actions++);
+  await Promise.resolve();
+  app.disable();
+  await app.activate();
+  const api = globalThis.SillyTavernStoryBranchTree;
+  rejectLoad(Error("old load failure"));
+  await pending;
+  assert.equal(actions, 0);
+  assert.ok(doc.getElementById("story-branch-tree-launcher"));
+  assert.equal(subscriptions.get("chat-loaded").size, 1);
+  assert.equal(globalThis.SillyTavernStoryBranchTree, api);
+});
+
+test("disabling before a queued window load starts avoids its request entirely", async t => {
+  const { app, calls } = await entryFixture(t);
+  await app.activate();
+  let actions = 0;
+  const pending = app.useUi(() => actions++);
+  app.disable();
+  await pending;
+  assert.equal(calls.templates, 0);
+  assert.equal(actions, 0);
+});
+
+test("a runtime installation failure still removes the launcher and unfinished runtime", async t => {
+  const { app, ctx, menu, calls } = await entryFixture(t);
+  t.mock.method(console, "error", () => {});
+  ctx.eventSource.on = () => { throw Error("host event API unavailable"); };
+  await app.activate();
+  assert.equal(menu.children.length, 0);
+  assert.equal(globalThis.SillyTavernStoryBranchTree, undefined);
+  assert.equal(calls.templates, 0);
 });
